@@ -1,0 +1,21 @@
+name: Build Problox
+
+on: [workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+      - name: Download, patch, sign and package
+        run: bash build.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Problox-arm64
+          path: build/Problox-arm64.dmg
+          if-no-files-found: error
+          compression-level: 0
