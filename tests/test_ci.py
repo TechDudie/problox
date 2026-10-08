@@ -120,6 +120,7 @@ class ControllerTests(unittest.TestCase):
         cm.request.assert_called_once()
         payload = cm.request.call_args.args[2]
         self.assertEqual(payload["instance_type"], "mac_mini_m2")
+        self.assertEqual(payload["environment"]["groups"], ["gha_runner"])
         self.assertEqual(payload["environment"]["variables"]["GHA_HEAD_SHA"], "a" * 40)
         self.assertNotIn("retry", cm.request.call_args.kwargs)
         outputs = self.outputs()
@@ -154,6 +155,7 @@ class ControllerTests(unittest.TestCase):
         cm.request.return_value = {"data": {"id": BUILD_ID}}
         with patch("codemagic.Codemagic", return_value=cm), \
                 patch("codemagic.wait_ready", side_effect=TimeoutError("startup deadline")), \
+                patch("codemagic.startup_diagnostics"), \
                 redirect_stdout(StringIO()):
             codemagic.prepare()
         cm.cancel.assert_called_once_with(BUILD_ID)
@@ -199,6 +201,22 @@ class ControllerTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Re-run all jobs"):
                 codemagic.finalize()
             cm.assert_not_called()
+
+    def test_startup_diagnostics_only_forward_redacted_bootstrap_files(self):
+        package = BytesIO()
+        from zipfile import ZipFile
+        with ZipFile(package, "w") as archive:
+            archive.writestr("logs/bootstrap-error.log", "safe bootstrap error")
+            archive.writestr("logs/other.log", "unrelated diagnostic")
+        cm = Mock()
+        cm.build.return_value = {"status": "failed", "artifacts": [{
+            "name": "problox_artifacts.zip", "size_in_bytes": len(package.getvalue()),
+            "short_lived_download_url": "https://example.invalid/archive?secret=signature"}]}
+        with patch("codemagic.urlopen", return_value=Response(package.getvalue())), redirect_stdout(StringIO()) as logs:
+            codemagic.startup_diagnostics(cm, BUILD_ID)
+        self.assertIn("safe bootstrap error", logs.getvalue())
+        self.assertNotIn("unrelated diagnostic", logs.getvalue())
+        self.assertNotIn("signature", logs.getvalue())
 
     def test_queued_job_watchdog_is_bounded(self):
         clock, cm, gh = Clock(), Mock(), Mock()

@@ -61,8 +61,10 @@ def checked(command, directory, log, secrets=()):
         raise RuntimeError(f"Runner setup failed (exit {result.returncode}); see redacted diagnostics")
 
 
-def download_runner(directory):
-    release = GitHub().request("GET", "/repos/actions/runner/releases/latest", retry=True)
+def download_runner(directory, gh=None):
+    # Authenticated metadata requests avoid the shared VM egress IP's small
+    # anonymous GitHub API quota. The archive download itself needs no PAT.
+    release = (gh or GitHub()).request("GET", "/repos/actions/runner/releases/latest", retry=True)
     version = release.get("tag_name", "")
     if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", version):
         raise RuntimeError("Invalid official runner release")
@@ -184,8 +186,8 @@ def bootstrap(directory):
     state = {"name": label, "created_at": time.time()}
     atomic_json(directory / STATE_NAME, state)
     try:
-        runner = download_runner(directory)
         gh = GitHub(token)
+        runner = download_runner(directory, gh)
         registration = gh.request("POST", f"/repos/{REPOSITORY}/actions/runners/registration-token")["token"]
         checked([str(runner / "config.sh"), "--unattended", "--ephemeral",
                  "--url", f"https://github.com/{REPOSITORY}", "--token", registration,
@@ -299,7 +301,11 @@ def main():
         result = globals()[args.command](directory)
         return result or 0
     except (ApiError, RuntimeError, TimeoutError, InterruptedError, KeyError, ValueError, OSError) as exc:
-        print(redact(str(exc), [os.environ.get("GHA_RUNNER_PAT", "")]))
+        message = redact(str(exc), [os.environ.get("GHA_RUNNER_PAT", "")])
+        logs = directory / "logs"
+        logs.mkdir(parents=True, exist_ok=True)
+        (logs / f"{args.command}-error.log").write_text(message + "\n", encoding="utf-8")
+        print(message)
         return 1
 
 

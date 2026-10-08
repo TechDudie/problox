@@ -8,7 +8,10 @@ import os
 import re
 import signal
 import time
+from io import BytesIO
 from pathlib import Path
+from urllib.request import urlopen
+from zipfile import BadZipFile, ZipFile
 
 from ci_api import REPOSITORY, TERMINAL, ApiError, Codemagic, GitHub, JsonApi
 
@@ -78,6 +81,43 @@ def wait_ready(cm, build_id, deadline):
     raise TimeoutError("Codemagic runner did not become ready within 10 minutes")
 
 
+def startup_diagnostics(cm, build_id):
+    """Forward only our redacted bootstrap logs, never API bodies or signed URLs."""
+    deadline = time.monotonic() + 30
+    try:
+        while time.monotonic() < deadline:
+            build = cm.build(build_id, deadline=deadline)
+            if build.get("artifacts") or build["status"] in TERMINAL:
+                break
+            time.sleep(3)
+        for artifact in build.get("artifacts", []):
+            url = artifact["short_lived_download_url"]
+            if not url.startswith("https://") or artifact["size_in_bytes"] > 8 * 1024 * 1024:
+                continue
+            with urlopen(url, timeout=10) as response:
+                data = response.read(8 * 1024 * 1024 + 1)
+            if len(data) > 8 * 1024 * 1024:
+                continue
+            if artifact["name"].endswith(".zip"):
+                with ZipFile(BytesIO(data)) as archive:
+                    for name in archive.namelist():
+                        if Path(name).name in {"bootstrap-error.log", "configuration.log"}:
+                            with archive.open(name) as source:
+                                print_diagnostic(source.read(16384).decode("utf-8", errors="replace"))
+            elif Path(artifact["name"]).name in {"bootstrap-error.log", "configuration.log"}:
+                print_diagnostic(data[:16384].decode("utf-8", errors="replace"))
+    except (ApiError, TimeoutError, RuntimeError, KeyError, OSError, BadZipFile):
+        warning("Redacted Codemagic startup diagnostics could not be retrieved; see its build page.")
+
+
+def print_diagnostic(message):
+    token = os.environ.get("CODEMAGIC_API_TOKEN", "")
+    if token:
+        message = message.replace(token, "[REDACTED]")
+    for line in message.splitlines():
+        print("Codemagic bootstrap: " + line)
+
+
 def prepare():
     attempt = os.environ["GITHUB_RUN_ATTEMPT"]
     label = runner_label(os.environ["GITHUB_RUN_ID"], attempt)
@@ -104,7 +144,7 @@ def prepare():
         response = cm.request("POST", f"/apps/{app_id}/builds", {
             "workflow_id": "gha-runner", "branch": "main", "instance_type": "mac_mini_m2",
             "ssh_access_enabled": False, "labels": [label],
-            "environment": {"variables": {
+            "environment": {"groups": ["gha_runner"], "variables": {
                 "GHA_REPOSITORY": REPOSITORY, "GHA_RUN_ID": os.environ["GITHUB_RUN_ID"],
                 "GHA_RUN_ATTEMPT": attempt, "GHA_HEAD_SHA": os.environ["GITHUB_SHA"],
             }},
@@ -113,10 +153,12 @@ def prepare():
         if not isinstance(build_id, str) or not re.fullmatch(ID_PATTERN, build_id):
             raise RuntimeError("Codemagic returned an invalid build ID")
         output("build_id", build_id)
+        print(f"Codemagic build: https://codemagic.io/app/{app_id}/build/{build_id}", flush=True)
         summary(f"[Codemagic build](https://codemagic.io/app/{app_id}/build/{build_id})")
         wait_ready(cm, build_id, deadline)
     except (ApiError, TimeoutError, RuntimeError, KeyError, TypeError) as exc:
         if build_id and isinstance(build_id, str) and re.fullmatch(ID_PATTERN, build_id):
+            startup_diagnostics(cm, build_id)
             cancel_safely(cm, build_id)
         reason = str(exc) if not isinstance(exc, (KeyError, TypeError)) else "Unexpected Codemagic response"
         warning("Codemagic unavailable; using GitHub only. " + reason)
