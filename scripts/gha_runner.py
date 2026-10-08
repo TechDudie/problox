@@ -99,6 +99,14 @@ def find_runner(gh, name, *, deadline=None):
                  if runner["name"] == name), None)
 
 
+def runner_id_from_settings(path):
+    # GitHub's .NET settings writer includes a UTF-8 byte-order mark.
+    value = json.loads(path.read_text(encoding="utf-8-sig")).get("agentId")
+    if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+        raise RuntimeError("Runner settings contain an invalid registration ID")
+    return value
+
+
 def stop_group(pid):
     if not pid:
         return
@@ -194,8 +202,7 @@ def bootstrap(directory):
                  "--name", label, "--labels", f"codemagic,{label}", "--work", "_work"],
                 runner, logs / "configuration.log", [token, registration])
         # Recover the ID even if startup fails before the next API poll.
-        settings = json.loads((runner / ".runner").read_text(encoding="utf-8"))
-        state["runner_id"] = settings["agentId"]
+        state["runner_id"] = runner_id_from_settings(runner / ".runner")
         atomic_json(directory / STATE_NAME, state)
         with (logs / "worker.log").open("w", encoding="utf-8") as worker_log:
             process = subprocess.Popen([sys.executable, str(Path(__file__).resolve()), "worker",

@@ -115,7 +115,7 @@ class ControllerTests(unittest.TestCase):
     def test_successful_prepare_allocates_once_and_releases_two_jobs(self):
         cm = Mock()
         cm.request.return_value = {"data": {"id": BUILD_ID}}
-        with patch("codemagic.Codemagic", return_value=cm), patch("codemagic.wait_ready"):
+        with patch("codemagic.Codemagic", return_value=cm), patch("codemagic.wait_ready"), redirect_stdout(StringIO()):
             codemagic.prepare()
         cm.request.assert_called_once()
         payload = cm.request.call_args.args[2]
@@ -167,6 +167,7 @@ class ControllerTests(unittest.TestCase):
         cm.request.return_value = {"data": {"id": BUILD_ID}}
         with patch("codemagic.Codemagic", return_value=cm), \
                 patch("codemagic.wait_ready", side_effect=InterruptedError("canceled")), \
+                redirect_stdout(StringIO()), \
                 self.assertRaises(InterruptedError):
             codemagic.prepare()
         cm.cancel.assert_called_once_with(BUILD_ID)
@@ -258,6 +259,11 @@ class RunnerTests(unittest.TestCase):
         self.directory = Path(self.temp.name) / ".gha-runner"
         self.directory.mkdir()
         (self.directory / "logs").mkdir()
+
+    def test_dotnet_runner_settings_with_utf8_bom_are_readable(self):
+        settings = self.directory / ".runner"
+        settings.write_bytes(b'\xef\xbb\xbf{"agentId":1234,"agentName":"problox-cm-123-1"}')
+        self.assertEqual(gha_runner.runner_id_from_settings(settings), 1234)
 
     def test_listener_environment_excludes_service_credentials(self):
         with patch.dict(os.environ, {"GHA_RUNNER_PAT": "pat", "CODEMAGIC_API_TOKEN": "cm",
