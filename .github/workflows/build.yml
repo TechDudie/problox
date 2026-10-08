@@ -5,17 +5,108 @@ on: [workflow_dispatch]
 permissions:
   contents: read
 
+concurrency:
+  group: problox-parallel-build
+  cancel-in-progress: false
+
 jobs:
-  build:
-    runs-on: macos-15
+  prepare:
+    name: Prepare runners
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    outputs:
+      attempt: ${{ steps.prepare.outputs.attempt }}
+      ready: ${{ steps.prepare.outputs.ready }}
+      build_id: ${{ steps.prepare.outputs.build_id }}
+      matrix: ${{ steps.prepare.outputs.matrix }}
+      release: ${{ steps.prepare.outputs.release }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v10.2.0
-      - name: Download, patch, sign and package
-        run: bash build.sh
-      - uses: actions/upload-artifact@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          name: Problox-arm64
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Check orchestration
+        run: python3 -m unittest discover -s tests -v
+      - name: Start Codemagic and confirm readiness
+        id: prepare
+        env:
+          CODEMAGIC_API_TOKEN: ${{ github.ref == 'refs/heads/main' && secrets.CODEMAGIC_API_TOKEN || '' }}
+          CODEMAGIC_APP_ID: ${{ vars.CODEMAGIC_APP_ID }}
+        run: python3 scripts/codemagic.py prepare
+
+  build:
+    name: Build (${{ matrix.provider }})
+    needs: prepare
+    # A partial rerun must not wait on a runner that already served its one job.
+    if: needs.prepare.outputs.attempt == github.run_attempt
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.prepare.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify ARM64 macOS toolchain
+        run: |
+          test "$(uname -m)" = arm64
+          sw_vers
+          xcodebuild -version
+      - uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+      - name: Download, patch, sign and package
+        env:
+          ROBLOX_RELEASE: ${{ needs.prepare.outputs.release }}
+        run: bash build.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: Problox-arm64-${{ matrix.provider }}-attempt-${{ github.run_attempt }}
           path: build/Problox-arm64.dmg
           if-no-files-found: error
           compression-level: 0
+          retention-days: 1
+
+  watchdog:
+    name: Monitor Codemagic
+    needs: prepare
+    if: needs.prepare.outputs.ready == 'true' && needs.prepare.outputs.attempt == github.run_attempt
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Bound runner queueing and lifetime
+        env:
+          CODEMAGIC_API_TOKEN: ${{ secrets.CODEMAGIC_API_TOKEN }}
+          CM_BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/codemagic.py watchdog
+
+  finalize:
+    name: Clean up and report
+    needs: [prepare, build, watchdog]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Stop remaining Codemagic build and report results
+        env:
+          CODEMAGIC_API_TOKEN: ${{ github.ref == 'refs/heads/main' && secrets.CODEMAGIC_API_TOKEN || '' }}
+          CM_BUILD_ID: ${{ needs.prepare.outputs.build_id }}
+          CM_READY: ${{ needs.prepare.outputs.ready }}
+          PREPARE_ATTEMPT: ${{ needs.prepare.outputs.attempt }}
+          PREPARE_RESULT: ${{ needs.prepare.result }}
+          BUILD_RESULT: ${{ needs.build.result }}
+          WATCHDOG_RESULT: ${{ needs.watchdog.result }}
+        run: python3 scripts/codemagic.py finalize

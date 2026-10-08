@@ -7,8 +7,15 @@ trap 'rm -rf "$work_dir"' EXIT
 mkdir -p build "$work_dir/dmg"
 curl_args=(--fail --silent --show-error --location --retry 3 --connect-timeout 15
   --max-time 300 --proto '=https' --proto-redir '=https')
-release=$(curl "${curl_args[@]}" https://clientsettingscdn.roblox.com/v2/client-version/MacPlayer |
-  jq -er '.clientVersionUpload | select(test("^version-[a-f0-9]{16}$"))')
+release=${ROBLOX_RELEASE:-}
+if [[ -z "$release" ]]; then
+  release=$(curl "${curl_args[@]}" https://clientsettingscdn.roblox.com/v2/client-version/MacPlayer |
+    jq -er '.clientVersionUpload | select(test("^version-[a-f0-9]{16}$"))')
+fi
+if [[ ! "$release" =~ ^version-[a-f0-9]{16}$ ]]; then
+  printf 'Invalid ROBLOX_RELEASE\n' >&2
+  exit 1
+fi
 curl "${curl_args[@]}" -o "$work_dir/Roblox.zip" \
   "https://setup.rbxcdn.com/mac/arm64/${release}-RobloxPlayer.zip"
 ditto -x -k "$work_dir/Roblox.zip" "$work_dir/upstream"

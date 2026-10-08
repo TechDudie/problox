@@ -1,0 +1,23 @@
+# yaml-language-server: $schema=https://codemagic.io/codemagic-schema.json
+workflows:
+  gha-runner:
+    name: Ephemeral GitHub Actions runner
+    instance_type: mac_mini_m2
+    max_build_duration: 25
+    environment:
+      xcode: "16.4"
+      groups:
+        - gha_runner
+    # GitHub starts this workflow through the API. Webhook triggers would
+    # allocate an extra machine without a matching GitHub job.
+    scripts:
+      - name: Bootstrap GitHub runner
+        script: python3 scripts/gha_runner.py bootstrap
+      - name: Serve GitHub runner
+        script: python3 scripts/gha_runner.py serve
+    artifacts:
+      - .gha-runner/logs/*.log
+    publishing:
+      scripts:
+        - name: Clean up ephemeral runner
+          script: python3 scripts/gha_runner.py cleanup
