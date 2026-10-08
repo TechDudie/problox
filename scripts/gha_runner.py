@@ -258,6 +258,7 @@ def worker(directory):
     finally:
         if process:
             stop_group(process.pid)
+            process.wait(timeout=10)
         atomic_json(directory / RESULT_NAME, {"code": code, "reason": reason})
     return code
 

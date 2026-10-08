@@ -4,10 +4,20 @@ from __future__ import annotations
 import json
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 REPOSITORY = "TechDudie/problox"
 TERMINAL = {"finished", "failed", "canceled", "timeout", "skipped"}
+
+
+class NoApiRedirects(HTTPRedirectHandler):
+    def redirect_request(self, _request, _response, _code, _message, _headers, _url):
+        # Credentials belong only to the explicit service endpoint. In
+        # particular, never turn a build POST into a redirected GET.
+        return None
+
+
+urlopen = build_opener(NoApiRedirects()).open
 
 
 class ApiError(RuntimeError):
@@ -41,10 +51,13 @@ class JsonApi:
                 request = Request(self.base + path, body, headers, method=method)
                 with urlopen(request, timeout=min(20, remaining)) as response:
                     data = response.read()
+                    status = getattr(response, "status", 200)
+                    content_type = getattr(response, "headers", {}).get("Content-Type", "unknown").split(";")[0]
                 try:
                     return json.loads(data) if data else {}
                 except (ValueError, UnicodeError) as exc:
-                    raise RuntimeError(f"{self.service} API returned invalid JSON") from exc
+                    raise RuntimeError(f"{self.service} API {method} {path} returned invalid JSON "
+                                       f"(HTTP {status}, {content_type})") from exc
             except HTTPError as exc:
                 error = ApiError(self.service, exc.code)
                 transient = exc.code == 429 or 500 <= exc.code < 600

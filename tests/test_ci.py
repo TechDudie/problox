@@ -40,6 +40,14 @@ class Clock:
 
 
 class ApiTests(unittest.TestCase):
+    def test_non_json_error_reports_endpoint_without_response_body(self):
+        response = Response(b"<html>secret token</html>")
+        response.status = 200
+        response.headers = {"Content-Type": "text/html; charset=utf-8"}
+        with patch("ci_api.urlopen", return_value=response), self.assertRaisesRegex(RuntimeError, "HTTP 200, text/html") as error:
+            ci_api.JsonApi("https://example.invalid", "Test").request("POST", "/builds")
+        self.assertNotIn("secret token", str(error.exception))
+
     def test_reads_retry_but_build_creation_does_not(self):
         for method, retry, expected_calls in [("GET", True, 2), ("POST", False, 1)]:
             with self.subTest(method=method):
