@@ -4,19 +4,21 @@ Use this directory as the GitHub repository root. GitHub discovers workflows
 in the repository's [.github/workflows](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax)
 directory.
 
-Run **Actions → Build Problox → Run workflow**. On `main`, the workflow starts
-a temporary Codemagic M2 runner, waits for it to connect, and builds in parallel
-on that runner and the existing
-[GitHub-hosted ARM64 macOS 15 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners).
-Both builds use the same repository commit and Roblox player release. Download
-`Problox-arm64-github-attempt-<n>` or `Problox-arm64-codemagic-attempt-<n>`;
-each contains `Problox-arm64.dmg`. Artifacts expire after one day.
+Run **Actions → Build Problox → Run workflow** and choose **Build runner**:
+
+- `codemagic` (default): start a temporary Codemagic M2 self-hosted runner and
+  build on it. This option requires the `main` branch.
+- `github`: build directly on the
+  [GitHub-hosted ARM64 macOS 15 runner](https://docs.github.com/en/actions/reference/runners/github-hosted-runners),
+  without starting Codemagic or its provisioning and monitoring jobs.
+
+Each run builds once at the selected commit and uploads one `Problox-arm64`
+artifact. Download and unzip it to get `Problox-arm64.dmg`. Artifacts expire
+after one day; rerunning a successful build replaces that run's artifact.
 
 If Codemagic is unavailable, has exhausted its free minutes, or does not become
-ready within ten minutes, the workflow builds on GitHub and reports a warning
-in its run summary. Builds dispatched from other branches or tags use GitHub
-only. A build failure after the Codemagic runner has started still fails the
-workflow; either runner's completed artifact remains available.
+ready within ten minutes, the run fails with a clear error. Select `github` in
+a new manual launch to build on GitHub. Use `github` for other branches or tags.
 
 Each run downloads the latest official Roblox ARM64 player from Roblox's CDN,
 verifies its original signature, embeds the SOCKS5 TCP/UDP and WebKit proxy patch,
@@ -43,7 +45,7 @@ bash build.sh
 
 To use a specific upstream release locally, set
 `ROBLOX_RELEASE=version-<16 lowercase hexadecimal digits>` when invoking the
-script. The CI workflow resolves this value once for both runners.
+script. CI resolves the latest release inside its single build job.
 
 ## Codemagic setup
 
@@ -77,25 +79,26 @@ The existing webhooks require no changes. This Codemagic workflow has no push
 or pull-request triggers: GitHub starts it through the API, preventing an
 extra runner without a matching job.
 
-Use **Re-run all jobs** or a fresh **Run workflow** for retries. A partial
-rerun is rejected before queueing a job on an already-removed runner. Each
-attempt receives a unique runner label and artifact names. Workflow runs are
-serialized to respect Codemagic's one-build concurrency; the two builds within
-a run execute together.
+For Codemagic retries, use **Re-run all jobs** or a fresh **Run workflow** so
+provisioning creates a new runner. A partial rerun cannot queue a build on an
+already-removed runner. Each attempt receives a unique runner label. Runs are
+serialized per provider to respect Codemagic's one-build concurrency without
+making GitHub builds wait for Codemagic runs.
 
 The runner handles one job and then deregisters. Its listener receives a
 minimal environment without Codemagic secrets. Cleanup deletes its local
 credentials and workspace, and redacted diagnostics are retained on the
 Codemagic build page. An unused listener stops after five minutes; GitHub build
 jobs time out after fifteen minutes; Codemagic has a twenty-five-minute hard
-limit. A watchdog cancels a stranded GitHub workflow instead of leaving a
-self-hosted job queued indefinitely. Abrupt VM loss can prevent immediate
-cleanup; GitHub removes disconnected ephemeral runners after one day.
+limit. The monitor also confirms cleanup and cancels a stranded GitHub workflow
+instead of leaving a self-hosted job queued indefinitely. Abrupt VM loss can
+prevent immediate cleanup; GitHub removes disconnected ephemeral runners after
+one day.
 
 Repository writers and changes to `main` must be trusted. The main-branch
 condition controls normal execution; a writer who can change workflows can
 also change that condition. Build jobs have read-only repository permissions,
-while only the queue watchdog can cancel GitHub runs.
+while only the Codemagic monitor can cancel GitHub runs.
 
 Rotate the GitHub PAT in Codemagic's encrypted variable group and rotate the
 Codemagic API token in the GitHub secret. The official runner is downloaded
@@ -103,7 +106,8 @@ with SHA-256 verification and automatic updates enabled. Dependabot checks
 the commit-pinned Actions dependencies weekly.
 
 Run orchestration checks with `python3 -m unittest discover -s tests -v`.
-The POSIX process-group test also runs in the workflow's Linux preparation job.
+These checks run during development; the build workflow does not rerun them
+on every manual launch.
 
 `proxy/` and the Mach-O patching routines in `patch.py` are copied from the
 existing Roblox proxy implementation. This directory has no dependency on its

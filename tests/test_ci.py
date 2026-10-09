@@ -21,7 +21,6 @@ import codemagic
 import gha_runner
 
 BUILD_ID = "6ac81a5e7f134e8495310c40"
-RELEASE = "version-0123456789abcdef"
 
 
 class Response(BytesIO):
@@ -101,22 +100,20 @@ class ControllerTests(unittest.TestCase):
                     "GITHUB_REPOSITORY": ci_api.REPOSITORY, "GITHUB_REF": "refs/heads/main",
                     "GITHUB_SHA": "a" * 40, "GITHUB_OUTPUT": str(root / "output"),
                     "GITHUB_STEP_SUMMARY": str(root / "summary"),
-                    "CODEMAGIC_APP_ID": BUILD_ID, "CODEMAGIC_API_TOKEN": "cm-test-token"}
+                    "CODEMAGIC_APP_ID": BUILD_ID, "CODEMAGIC_API_TOKEN": "cm-test-token",
+                    "PROVISION_ATTEMPT": "1", "CM_BUILD_ID": BUILD_ID, "GH_TOKEN": "gh-test-token"}
         self.environment = patch.dict(os.environ, self.env)
         self.environment.start()
         self.addCleanup(self.environment.stop)
-        self.resolve = patch("codemagic.resolve_release", return_value=RELEASE)
-        self.resolve.start()
-        self.addCleanup(self.resolve.stop)
 
     def outputs(self):
         return dict(line.split("=", 1) for line in Path(self.env["GITHUB_OUTPUT"]).read_text().splitlines())
 
-    def test_successful_prepare_allocates_once_and_releases_two_jobs(self):
+    def test_provision_allocates_once_and_returns_one_runner(self):
         cm = Mock()
         cm.request.return_value = {"data": {"id": BUILD_ID}}
         with patch("codemagic.Codemagic", return_value=cm), patch("codemagic.wait_ready"), redirect_stdout(StringIO()):
-            codemagic.prepare()
+            codemagic.provision()
         cm.request.assert_called_once()
         payload = cm.request.call_args.args[2]
         self.assertEqual(payload["instance_type"], "mac_mini_m2")
@@ -124,43 +121,40 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(payload["environment"]["variables"]["GHA_HEAD_SHA"], "a" * 40)
         self.assertNotIn("retry", cm.request.call_args.kwargs)
         outputs = self.outputs()
-        self.assertEqual(outputs["ready"], "true")
-        self.assertEqual(outputs["release"], RELEASE)
-        matrix = json.loads(outputs["matrix"])["include"]
-        self.assertEqual(len(matrix), 2)
-        self.assertIn("problox-cm-123-1", matrix[1]["runner"])
+        self.assertEqual(outputs["build_id"], BUILD_ID)
+        self.assertEqual(json.loads(outputs["runner"]),
+                         ["self-hosted", "macOS", "ARM64", "codemagic", "problox-cm-123-1"])
 
     def test_missing_token_and_other_refs_never_allocate(self):
         for changes in [{"CODEMAGIC_API_TOKEN": ""}, {"GITHUB_REF": "refs/heads/feature"},
                         {"GITHUB_REF": "refs/tags/main"}]:
             with self.subTest(changes=changes), patch.dict(os.environ, changes), \
-                    patch("codemagic.Codemagic") as cm, redirect_stdout(StringIO()):
-                codemagic.prepare()
+                    patch("codemagic.Codemagic") as cm:
+                with self.assertRaises(RuntimeError):
+                    codemagic.provision()
                 cm.assert_not_called()
-                self.assertEqual(self.outputs()["ready"], "false")
-                self.assertEqual(len(json.loads(self.outputs()["matrix"])["include"]), 1)
 
-    def test_exhausted_quota_falls_back_without_second_start(self):
+    def test_exhausted_quota_fails_without_starting_another_build(self):
         cm = Mock()
         cm.request.side_effect = ci_api.ApiError("Codemagic", 402)
-        with patch("codemagic.Codemagic", return_value=cm), redirect_stdout(StringIO()) as logs:
-            codemagic.prepare()
+        with patch("codemagic.Codemagic", return_value=cm), redirect_stdout(StringIO()), \
+                self.assertRaisesRegex(RuntimeError, "Select github"):
+            codemagic.provision()
         cm.request.assert_called_once()
         cm.cancel.assert_not_called()
-        self.assertEqual(self.outputs()["ready"], "false")
-        self.assertIn("GitHub only", logs.getvalue())
+        self.assertNotIn("runner", self.outputs())
 
-    def test_timeout_cancels_identified_build_and_keeps_native_matrix(self):
+    def test_startup_timeout_cancels_build_and_never_releases_runner(self):
         cm = Mock()
         cm.request.return_value = {"data": {"id": BUILD_ID}}
         with patch("codemagic.Codemagic", return_value=cm), \
                 patch("codemagic.wait_ready", side_effect=TimeoutError("startup deadline")), \
                 patch("codemagic.startup_diagnostics"), \
-                redirect_stdout(StringIO()):
-            codemagic.prepare()
+                redirect_stdout(StringIO()), self.assertRaisesRegex(RuntimeError, "startup deadline"):
+            codemagic.provision()
         cm.cancel.assert_called_once_with(BUILD_ID)
         self.assertEqual(self.outputs()["build_id"], BUILD_ID)
-        self.assertEqual(self.outputs()["ready"], "false")
+        self.assertNotIn("runner", self.outputs())
 
     def test_cancellation_during_startup_cleans_up_and_propagates(self):
         cm = Mock()
@@ -169,7 +163,7 @@ class ControllerTests(unittest.TestCase):
                 patch("codemagic.wait_ready", side_effect=InterruptedError("canceled")), \
                 redirect_stdout(StringIO()), \
                 self.assertRaises(InterruptedError):
-            codemagic.prepare()
+            codemagic.provision()
         cm.cancel.assert_called_once_with(BUILD_ID)
 
     def test_readiness_tolerates_initial_404_and_requires_bootstrap_success(self):
@@ -197,10 +191,10 @@ class ControllerTests(unittest.TestCase):
         self.assertNotEqual(codemagic.runner_label("123", "1"), codemagic.runner_label("123", "2"))
 
     def test_partial_rerun_fails_before_touching_previous_build(self):
-        with patch.dict(os.environ, {"PREPARE_ATTEMPT": "1", "GITHUB_RUN_ATTEMPT": "2"}), \
+        with patch.dict(os.environ, {"PROVISION_ATTEMPT": "1", "GITHUB_RUN_ATTEMPT": "2"}), \
                 patch("codemagic.Codemagic") as cm:
             with self.assertRaisesRegex(RuntimeError, "Re-run all jobs"):
-                codemagic.finalize()
+                codemagic.monitor()
             cm.assert_not_called()
 
     def test_startup_diagnostics_only_forward_redacted_bootstrap_files(self):
@@ -219,7 +213,7 @@ class ControllerTests(unittest.TestCase):
         self.assertNotIn("unrelated diagnostic", logs.getvalue())
         self.assertNotIn("signature", logs.getvalue())
 
-    def test_queued_job_watchdog_is_bounded(self):
+    def test_queued_job_monitor_is_bounded(self):
         clock, cm, gh = Clock(), Mock(), Mock()
         cm.build.return_value = {"status": "building"}
         gh.paginated.return_value = [{"name": "Build (codemagic)", "status": "queued"}]
@@ -228,28 +222,56 @@ class ControllerTests(unittest.TestCase):
             codemagic.watch_jobs(cm, gh, BUILD_ID, "123", "1")
         self.assertEqual(clock.now, codemagic.QUEUE_SECONDS)
 
-    def test_watchdog_failure_cancels_both_services(self):
+    def test_monitor_failure_cancels_both_services(self):
         cm, gh = Mock(), Mock()
         with patch.dict(os.environ, {"CM_BUILD_ID": BUILD_ID, "GH_TOKEN": "gh-test-token"}), \
                 patch("codemagic.Codemagic", return_value=cm), patch("codemagic.GitHub", return_value=gh), \
                 patch("codemagic.watch_jobs", side_effect=RuntimeError("listener lost")), \
                 self.assertRaisesRegex(RuntimeError, "listener lost"):
-            codemagic.watchdog()
+            codemagic.monitor()
         cm.cancel.assert_called_once_with(BUILD_ID)
         gh.request.assert_called_once_with("POST", f"/repos/{ci_api.REPOSITORY}/actions/runs/123/force-cancel")
 
-    def test_completed_failed_job_is_reported_by_build_not_queue_watchdog(self):
+    def test_completed_failed_job_does_not_wait_for_a_nonexistent_next_job(self):
         cm, gh = Mock(), Mock()
         gh.paginated.return_value = [{"name": "Build (codemagic)", "status": "completed", "conclusion": "failure"}]
         codemagic.watch_jobs(cm, gh, BUILD_ID, "123", "1")
         cm.build.assert_not_called()
 
-    def test_finalizer_does_not_hide_a_real_build_failure(self):
-        with patch.dict(os.environ, {"PREPARE_ATTEMPT": "1", "CM_BUILD_ID": "", "CM_READY": "false",
-                                     "PREPARE_RESULT": "success", "BUILD_RESULT": "failure",
-                                     "WATCHDOG_RESULT": "skipped"}), \
-                self.assertRaisesRegex(RuntimeError, "build did not complete"):
-            codemagic.finalize()
+    def test_monitor_requires_successful_cleanup_after_job_completion(self):
+        for status in ["finished", "failed"]:
+            cm, gh = Mock(), Mock()
+            cm.build.return_value = {"status": status}
+            with self.subTest(status=status), patch("codemagic.Codemagic", return_value=cm), \
+                    patch("codemagic.GitHub", return_value=gh), patch("codemagic.watch_jobs"), \
+                    redirect_stdout(StringIO()):
+                if status == "finished":
+                    codemagic.monitor()
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "clean up successfully"):
+                        codemagic.monitor()
+                cm.cancel.assert_not_called()
+                gh.request.assert_not_called()
+
+    def test_cleanup_deadline_cancels_codemagic_without_cancelling_completed_github_job(self):
+        clock, cm, gh = Clock(), Mock(), Mock()
+        cm.build.return_value = {"status": "building"}
+        with patch("codemagic.Codemagic", return_value=cm), patch("codemagic.GitHub", return_value=gh), \
+                patch("codemagic.watch_jobs"), patch("codemagic.time.monotonic", clock.monotonic), \
+                patch("codemagic.time.sleep", clock.sleep), self.assertRaisesRegex(TimeoutError, "cleanup"):
+            codemagic.monitor()
+        self.assertEqual(clock.now, 45)
+        cm.cancel.assert_called_once_with(BUILD_ID)
+        gh.request.assert_not_called()
+
+    def test_interrupt_during_monitor_cancels_both_services(self):
+        cm, gh = Mock(), Mock()
+        with patch("codemagic.Codemagic", return_value=cm), patch("codemagic.GitHub", return_value=gh), \
+                patch("codemagic.watch_jobs", side_effect=InterruptedError("canceled")), \
+                self.assertRaises(InterruptedError):
+            codemagic.monitor()
+        cm.cancel.assert_called_once_with(BUILD_ID)
+        gh.request.assert_called_once_with("POST", f"/repos/{ci_api.REPOSITORY}/actions/runs/123/force-cancel")
 
 
 class RunnerTests(unittest.TestCase):

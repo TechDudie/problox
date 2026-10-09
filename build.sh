@@ -16,6 +16,7 @@ if [[ ! "$release" =~ ^version-[a-f0-9]{16}$ ]]; then
   printf 'Invalid ROBLOX_RELEASE\n' >&2
   exit 1
 fi
+printf 'Building Roblox release %s\n' "$release"
 curl "${curl_args[@]}" -o "$work_dir/Roblox.zip" \
   "https://setup.rbxcdn.com/mac/arm64/${release}-RobloxPlayer.zip"
 ditto -x -k "$work_dir/Roblox.zip" "$work_dir/upstream"

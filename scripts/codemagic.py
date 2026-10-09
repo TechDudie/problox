@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GitHub-side provisioning, watchdog and cleanup of one Codemagic build."""
+"""Provision and supervise the selected Codemagic self-hosted runner."""
 from __future__ import annotations
 
 import argparse
@@ -13,13 +13,12 @@ from pathlib import Path
 from urllib.request import urlopen
 from zipfile import BadZipFile, ZipFile
 
-from ci_api import REPOSITORY, TERMINAL, ApiError, Codemagic, GitHub, JsonApi
+from ci_api import REPOSITORY, TERMINAL, ApiError, Codemagic, GitHub
 
 BOOTSTRAP_ACTION = "Bootstrap GitHub runner"
 STARTUP_SECONDS = 600
 QUEUE_SECONDS = 300
-WATCHDOG_SECONDS = 1200
-RELEASE_PATTERN = r"version-[a-f0-9]{16}"
+MONITOR_SECONDS = 1200
 ID_PATTERN = r"[a-f0-9]{24}"
 
 
@@ -42,23 +41,6 @@ def runner_label(run_id, attempt):
     if not re.fullmatch(r"[1-9][0-9]*", run_id) or not re.fullmatch(r"[1-9][0-9]*", attempt):
         raise ValueError("Invalid GitHub run ID or attempt")
     return f"problox-cm-{run_id}-{attempt}"
-
-
-def build_matrix(label=None):
-    include = [{"provider": "github", "runner": ["macos-15"]}]
-    if label:
-        include.append({"provider": "codemagic",
-                        "runner": ["self-hosted", "macOS", "ARM64", "codemagic", label]})
-    return json.dumps({"include": include}, separators=(",", ":"))
-
-
-def resolve_release():
-    data = JsonApi("https://clientsettingscdn.roblox.com", "Roblox").request(
-        "GET", "/v2/client-version/MacPlayer", retry=True, deadline=time.monotonic() + 60)
-    release = data.get("clientVersionUpload", "")
-    if not re.fullmatch(RELEASE_PATTERN, release):
-        raise RuntimeError("Roblox returned an invalid player release")
-    return release
 
 
 def wait_ready(cm, build_id, deadline):
@@ -118,26 +100,18 @@ def print_diagnostic(message):
         print("Codemagic bootstrap: " + line)
 
 
-def prepare():
-    attempt = os.environ["GITHUB_RUN_ATTEMPT"]
-    label = runner_label(os.environ["GITHUB_RUN_ID"], attempt)
-    output("attempt", attempt)
-    output("ready", "false")
-    output("build_id", "")
-    output("matrix", build_matrix())
-    release = resolve_release()
-    output("release", release)
-    summary(f"Source: `{os.environ['GITHUB_SHA']}`  \nRoblox release: `{release}`")
+def provision():
     if os.environ["GITHUB_REF"] != "refs/heads/main" or os.environ["GITHUB_REPOSITORY"] != REPOSITORY:
-        summary("GitHub runner only: Codemagic is enabled for this repository's `main` branch.")
-        return
+        raise RuntimeError("Codemagic requires this repository's main branch. Select github for other refs.")
     token = os.environ.get("CODEMAGIC_API_TOKEN", "")
     app_id = os.environ.get("CODEMAGIC_APP_ID", "")
     if not token or not re.fullmatch(ID_PATTERN, app_id):
-        reason = "Set CODEMAGIC_API_TOKEN and a valid CODEMAGIC_APP_ID to enable the second runner."
-        warning(reason)
-        summary("**GitHub-only fallback:** " + reason)
-        return
+        raise RuntimeError("Codemagic requires CODEMAGIC_API_TOKEN and a valid CODEMAGIC_APP_ID.")
+    attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+    label = runner_label(os.environ["GITHUB_RUN_ID"], attempt)
+    output("attempt", attempt)
+    output("build_id", "")
+    summary(f"Runner: Codemagic M2  \nSource: `{os.environ['GITHUB_SHA']}`")
     cm, build_id = Codemagic(token), None
     try:
         deadline = time.monotonic() + STARTUP_SECONDS
@@ -161,16 +135,14 @@ def prepare():
             startup_diagnostics(cm, build_id)
             cancel_safely(cm, build_id)
         reason = str(exc) if not isinstance(exc, (KeyError, TypeError)) else "Unexpected Codemagic response"
-        warning("Codemagic unavailable; using GitHub only. " + reason)
-        summary("**GitHub-only fallback:** " + reason)
-        return
+        summary("**Codemagic could not start:** " + reason)
+        raise RuntimeError("Codemagic could not start. " + reason + " Select github to use GitHub-hosted compute.") from exc
     except (KeyboardInterrupt, InterruptedError):
         if build_id:
             cancel_safely(cm, build_id)
         raise
-    output("matrix", build_matrix(label))
-    output("ready", "true")
-    summary(f"Both runners are ready. Codemagic label: `{label}`.")
+    output("runner", json.dumps(["self-hosted", "macOS", "ARM64", "codemagic", label]))
+    summary(f"Codemagic runner is ready. Label: `{label}`.")
 
 
 def cancel_safely(cm, build_id):
@@ -181,7 +153,7 @@ def cancel_safely(cm, build_id):
 
 
 def watch_jobs(cm, gh, build_id, run_id, attempt):
-    deadline = time.monotonic() + WATCHDOG_SECONDS
+    deadline = time.monotonic() + MONITOR_SECONDS
     queue_deadline = time.monotonic() + QUEUE_SECONDS
     api_failure_since = None
     while time.monotonic() < deadline:
@@ -200,7 +172,7 @@ def watch_jobs(cm, gh, build_id, run_id, attempt):
                 raise TimeoutError("Codemagic job did not start within five minutes of readiness")
             api_failure_since = None
         except (ApiError, TimeoutError) as exc:
-            # Polling errors cannot extend the watchdog's wall-clock deadline.
+            # Polling errors cannot extend the monitor's wall-clock deadline.
             if isinstance(exc, TimeoutError) and str(exc).startswith("Codemagic job"):
                 raise
             if api_failure_since is None:
@@ -208,58 +180,45 @@ def watch_jobs(cm, gh, build_id, run_id, attempt):
             if time.monotonic() - api_failure_since >= 120:
                 raise RuntimeError("CI monitoring APIs were unavailable for two minutes") from exc
         time.sleep(min(5, max(0, deadline - time.monotonic())))
-    raise TimeoutError("Codemagic watchdog reached its 20-minute deadline")
+    raise TimeoutError("Codemagic monitor reached its 20-minute deadline")
 
 
-def watchdog():
+def wait_finished(cm, build_id):
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        status = cm.build(build_id, deadline=deadline)["status"]
+        if status in TERMINAL:
+            return status
+        time.sleep(min(3, max(0, deadline - time.monotonic())))
+    raise TimeoutError("Codemagic did not finish cleanup within 45 seconds")
+
+
+def monitor():
+    if os.environ["PROVISION_ATTEMPT"] != os.environ["GITHUB_RUN_ATTEMPT"]:
+        raise RuntimeError("Partial reruns cannot reuse an ephemeral runner. Use Re-run all jobs or Run workflow.")
     cm = Codemagic(os.environ["CODEMAGIC_API_TOKEN"])
     gh = GitHub(os.environ["GH_TOKEN"])
     build_id = os.environ["CM_BUILD_ID"]
+    job_finished, cm_status = False, None
     try:
         watch_jobs(cm, gh, build_id, os.environ["GITHUB_RUN_ID"], os.environ["GITHUB_RUN_ATTEMPT"])
-    except (ApiError, TimeoutError, RuntimeError, KeyError, KeyboardInterrupt, InterruptedError):
-        cancel_safely(cm, build_id)
-        # A queued self-hosted job has no job execution timeout. Force-cancel
-        # the run to bound queueing even if another always() job is present.
-        try:
-            gh.request("POST", f"/repos/{REPOSITORY}/actions/runs/{os.environ['GITHUB_RUN_ID']}/force-cancel")
-        except ApiError as exc:
-            if exc.status != 409:
-                warning("GitHub cancellation could not be confirmed.")
-        raise
-
-
-def finalize():
-    attempt = os.environ.get("PREPARE_ATTEMPT", "")
-    if attempt and attempt != os.environ["GITHUB_RUN_ATTEMPT"]:
-        raise RuntimeError("Partial reruns cannot reuse an ephemeral runner. Use Re-run all jobs or Run workflow.")
-    cm_status = None
-    if os.environ.get("CM_BUILD_ID") and os.environ.get("CODEMAGIC_API_TOKEN"):
-        cm = Codemagic(os.environ["CODEMAGIC_API_TOKEN"])
-        build_id = os.environ["CM_BUILD_ID"]
-        deadline = time.monotonic() + 45
-        try:
-            while time.monotonic() < deadline:
-                cm_status = cm.build(build_id, deadline=deadline)["status"]
-                if cm_status in TERMINAL:
-                    break
-                time.sleep(3)
-        except (ApiError, TimeoutError, RuntimeError):
-            warning("Codemagic's final status could not be confirmed.")
-        finally:
-            if cm_status not in TERMINAL:
-                cancel_safely(cm, build_id)
-        summary(f"Codemagic final status: `{cm_status or 'unknown; cancellation requested'}`.")
-    results = {key: os.environ.get(key, "skipped") for key in
-               ("PREPARE_RESULT", "BUILD_RESULT", "WATCHDOG_RESULT")}
-    summary("| Stage | Result |\n| --- | --- |\n" + "\n".join(
-        f"| {key.removesuffix('_RESULT').lower()} | {value} |" for key, value in results.items()))
-    if results["PREPARE_RESULT"] != "success" or results["BUILD_RESULT"] != "success":
-        raise RuntimeError("The build did not complete successfully; see the job logs")
-    if results["WATCHDOG_RESULT"] not in {"success", "skipped"}:
-        raise RuntimeError("The Codemagic watchdog did not complete successfully")
-    if os.environ.get("CM_READY") == "true" and cm_status != "finished":
-        raise RuntimeError("The Codemagic runner did not finish and clean up successfully")
+        job_finished = True
+        cm_status = wait_finished(cm, build_id)
+        print(f"Codemagic final status: {cm_status}", flush=True)
+        summary(f"Codemagic final status: `{cm_status}`.")
+        if cm_status != "finished":
+            raise RuntimeError("The Codemagic runner did not finish and clean up successfully")
+    finally:
+        if cm_status not in TERMINAL:
+            cancel_safely(cm, build_id)
+        if not job_finished:
+            # A queued self-hosted job has no execution timeout. Force-cancel
+            # bounds queueing even while this always() monitor is running.
+            try:
+                gh.request("POST", f"/repos/{REPOSITORY}/actions/runs/{os.environ['GITHUB_RUN_ID']}/force-cancel")
+            except ApiError as exc:
+                if exc.status != 409:
+                    warning("GitHub cancellation could not be confirmed.")
 
 
 def interrupt(_signum, _frame):
@@ -268,7 +227,7 @@ def interrupt(_signum, _frame):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("prepare", "watchdog", "finalize"))
+    parser.add_argument("command", choices=("provision", "monitor"))
     args = parser.parse_args()
     signal.signal(signal.SIGTERM, interrupt)
     try:
